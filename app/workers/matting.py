@@ -93,7 +93,7 @@ def gpu_mem_budget_mb() -> int:
             f"{GPU_MEM_BUDGET_ENV}={raw!r} is not a whole number of MiB "
             f"(minimum {MIN_GPU_MEM_BUDGET_MB})"
         ) from None
-    if value <= 0 or value < MIN_GPU_MEM_BUDGET_MB:
+    if value < MIN_GPU_MEM_BUDGET_MB:
         raise ValueError(
             f"{GPU_MEM_BUDGET_ENV}={value} is too small to load a model: "
             f"minimum {MIN_GPU_MEM_BUDGET_MB} MiB"
@@ -256,8 +256,8 @@ class BiRefNetMattingBackend(MattingBackend):
     #: MASK-BATCH-1): unbounded, BiRefNet's arena grows to the whole card and
     #: the base-keep pass spills into shared memory (~5.5 s per image instead
     #: of ~0.7 s); a 6 or 7 GiB cap fails (one decoder tensor is 784 MiB);
-    #: 8 GiB runs, with the same masks as unbounded. Now the model's WEIGHT in
-    #: the split of ``MASK_GPU_MEM_BUDGET_MB`` (its limit is 8/12 of it).
+    #: 8 GiB runs, with the same masks as unbounded. The session's limit is
+    #: ``gpu_mem_limit``: ``BIREFNET_FLOOR_BYTES`` at every accepted budget.
     GPU_MEM_LIMIT: ClassVar[int] = 8 << 30
     #: ImageNet normalization stats used by the model's own preprocessor.
     MEAN = (0.485, 0.456, 0.406)
@@ -478,8 +478,9 @@ class IsNetMattingBackend(BiRefNetMattingBackend):
 
     name: ClassVar[str] = "isnet"
     #: Measured (MASK-BATCH-1): an IS-Net session runs within a 1 GiB arena;
-    #: 2 GiB leaves room, and adds nothing to the measured peak. Its weight in
-    #: the budget split (each session is 2/12 of ``MASK_GPU_MEM_BUDGET_MB``).
+    #: 2 GiB leaves room, and adds nothing to the measured peak. The session's
+    #: limit is ``gpu_mem_limit``: half of ``MASK_GPU_MEM_BUDGET_MB`` less
+    #: BiRefNet's 8 GiB (2 GiB at the default 12288).
     GPU_MEM_LIMIT: ClassVar[int] = 2 << 30
 
     def _preprocess(self, image: Image.Image) -> np.ndarray:
