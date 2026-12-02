@@ -1086,6 +1086,24 @@ def test_a_backend_that_is_no_mask_model_is_refused(db_session: Session, tmp_pat
     assert "not a mask model" in _events(events, "refused")[0]["detail"]
 
 
+def test_a_run_reports_its_gpu_budget_and_each_sessions_cap(
+    db_session: Session, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GPU1-FIX: the run's log says which caps it ran under (MiB)."""
+    monkeypatch.setenv("MASK_GPU_MEM_BUDGET_MB", "10240")
+    raw = _Raw(tmp_path / "raw")
+    events: list[dict[str, Any]] = []
+    rt = _runtime(db_session, tmp_path, raw, backend=StubMattingBackend(), events=events)
+    mb.run_batch([raw.add(1)], mb.BatchConfig(), rt)
+    (budget,) = _events(events, "gpu_budget")
+    assert budget == {
+        "event": "gpu_budget",
+        "budget_mib": 10240,
+        "birefnet_limit_mib": 8192,
+        "isnet_limit_mib": 1024,
+    }
+
+
 def test_the_dry_run_touches_nothing(tmp_path: Path) -> None:
     raw = _Raw(tmp_path / "raw")
     items = [raw.add(n, rank=n % 3) for n in range(5)]
