@@ -85,8 +85,10 @@ def test_cuda_is_the_default_and_asks_for_cuda_first_with_the_pinned_options(
     (session,) = fake_ort.sessions
     assert _names(session) == ["CUDAExecutionProvider", "CPUExecutionProvider"]
     assert session.requested[0] == ("CUDAExecutionProvider", backend.cuda_provider_options())
+    # GPU1-FIX: BiRefNet keeps its 8 GiB floor at the default 12288 MiB budget
     assert backend.cuda_provider_options() == {**CUDA_PROVIDER_OPTIONS, "gpu_mem_limit": 8 << 30}
     assert CUDA_PROVIDER_OPTIONS["device_id"] == 0
+    assert CUDA_PROVIDER_OPTIONS["arena_extend_strategy"] == "kSameAsRequested"
     assert backend.active_provider == "CUDAExecutionProvider"
 
 
@@ -99,8 +101,101 @@ def test_each_model_has_its_own_gpu_arena_cap() -> None:
     assert IsNetMattingBackend.GPU_MEM_LIMIT == 2 << 30
     assert (
         IsNetMattingBackend(model_path="/i.onnx").cuda_provider_options()["gpu_mem_limit"]
-        == 2 << 30
+        == 2 << 30  # half of the default 12288 MiB less BiRefNet's 8 GiB
     )
+
+
+# GPU1-FIX: one total budget; BiRefNet keeps its measured 8 GiB, the donors split the rest.
+
+
+def test_the_default_budget_keeps_the_current_caps(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("MASK_GPU_MEM_BUDGET_MB", raising=False)
+    assert matting.gpu_mem_budget_mb() == 12288
+    birefnet = matting.gpu_mem_limit(BiRefNetMattingBackend.GPU_MEM_LIMIT)
+    isnet = matting.gpu_mem_limit(IsNetMattingBackend.GPU_MEM_LIMIT)
+    assert (birefnet, isnet) == (8 << 30, 2 << 30)  # exactly today's 8/2/2 GiB
+    assert birefnet + 2 * isnet == 12288 << 20
+
+
+def test_a_budget_above_the_minimum_gives_birefnet_its_floor_and_the_rest_to_the_donors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MASK_GPU_MEM_BUDGET_MB", "11264")
+    assert matting.gpu_mem_limit(BiRefNetMattingBackend.GPU_MEM_LIMIT) == 8 << 30
+    assert matting.gpu_mem_limit(IsNetMattingBackend.GPU_MEM_LIMIT) == 1536 << 20
+    options = IsNetMattingBackend(model_path="/i.onnx").cuda_provider_options()
+    assert options["gpu_mem_limit"] == 1536 << 20
+    assert options["arena_extend_strategy"] == "kSameAsRequested"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        *("abc", "8.5", "-1", "0", "6144", "10239", "1"),
+        # GPU1-FIX S1: above the card's caps, or not plain ASCII digits
+        *("12289", "99999999999999999", "+10240", "10_240", "１０２４０", "١٠٢٤٠"),
+    ],
+)
+def test_an_invalid_too_small_or_too_large_budget_is_refused(
+    monkeypatch: pytest.MonkeyPatch, raw: str
+) -> None:
+    monkeypatch.setenv("MASK_GPU_MEM_BUDGET_MB", raw)
+    with pytest.raises(ValueError, match="MASK_GPU_MEM_BUDGET_MB.*minimum 10240.*maximum 12288"):
+        matting.gpu_mem_budget_mb()
+
+
+def test_the_maximum_budget_is_accepted_and_padding_is_stripped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MASK_GPU_MEM_BUDGET_MB", " 12288\n")
+    assert matting.gpu_mem_budget_mb() == matting.MAX_GPU_MEM_BUDGET_MB == 12288
+
+
+def test_the_minimum_budget_loads_both_models_and_blank_is_the_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BiRefNet needs 8 GiB (6 and 7 GiB failed, MASK-BATCH-1) and an IS-Net 1 GiB:
+    at the minimum BiRefNet still has its 8 GiB and each donor its 1 GiB."""
+    monkeypatch.setenv("MASK_GPU_MEM_BUDGET_MB", "10240")
+    assert matting.gpu_mem_budget_mb() == 10240
+    assert matting.gpu_mem_limit(BiRefNetMattingBackend.GPU_MEM_LIMIT) == 8 << 30
+    assert matting.gpu_mem_limit(IsNetMattingBackend.GPU_MEM_LIMIT) == 1 << 30
+    monkeypatch.setenv("MASK_GPU_MEM_BUDGET_MB", "  ")
+    assert matting.gpu_mem_budget_mb() == 12288
+
+
+@pytest.mark.parametrize("budget", range(10240, 12289, 512))
+def test_no_accepted_budget_starves_birefnet(monkeypatch: pytest.MonkeyPatch, budget: int) -> None:
+    monkeypatch.setenv("MASK_GPU_MEM_BUDGET_MB", str(budget))
+    birefnet = matting.gpu_mem_limit(BiRefNetMattingBackend.GPU_MEM_LIMIT)
+    isnet = matting.gpu_mem_limit(IsNetMattingBackend.GPU_MEM_LIMIT)
+    assert birefnet >= 8 << 30 and isnet >= 1 << 30
+    assert birefnet + 2 * isnet <= budget << 20
+
+
+@pytest.mark.parametrize("budget", [10240, 11264, 12288])
+def test_the_sessions_the_mask_batch_loads_stay_within_the_budget(
+    fake_ort: _FakeOrt, monkeypatch: pytest.MonkeyPatch, budget: int
+) -> None:
+    """GPU1: the 11-02 terminal crash was the card's memory (the batch held ~11.3 of
+    12.3 GB). Every CUDA arena the mask batch's backend asks for, summed over the
+    sessions it really loads (BiRefNet plus both IS-Net donors), stays within
+    ``MASK_GPU_MEM_BUDGET_MB``, and BiRefNet keeps its 8 GiB."""
+    monkeypatch.setenv("MASK_GPU_MEM_BUDGET_MB", str(budget))
+    backend = masks_cli.make_backend(
+        "birefnet-basekept", "/b.onnx", "/g.onnx", "/a.onnx", device="cuda", cpu_threads=0
+    )
+    assert backend is not None
+    backend.load()
+    limits = [
+        dict(options)["gpu_mem_limit"]
+        for session in fake_ort.sessions
+        for name, options in [p for p in session.requested if isinstance(p, tuple)]
+        if name == "CUDAExecutionProvider"
+    ]
+    assert len(limits) == 3
+    assert limits[0] == 8 << 30
+    assert sum(limits) <= budget << 20
 
 
 def test_cuda_refuses_a_session_without_cuda(fake_ort: _FakeOrt) -> None:

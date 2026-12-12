@@ -217,6 +217,16 @@ def link_image_to_user(db_session: Session):
 
 
 @pytest.fixture(autouse=True)
+def _no_shell_gpu_budget() -> Generator[None, None, None]:
+    """GPU1-FIX: a MASK_GPU_MEM_BUDGET_MB exported in the shell never reaches a
+    test; a test that needs one sets it itself. Its own MonkeyPatch, not the
+    test's: a test's ``monkeypatch.undo()`` must not bring the shell value back."""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.delenv("MASK_GPU_MEM_BUDGET_MB", raising=False)
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _restore_process_logging() -> Generator[None, None, None]:
     import logging
 

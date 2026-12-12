@@ -1086,6 +1086,24 @@ def test_a_backend_that_is_no_mask_model_is_refused(db_session: Session, tmp_pat
     assert "not a mask model" in _events(events, "refused")[0]["detail"]
 
 
+def test_a_run_reports_its_gpu_budget_and_each_sessions_cap(
+    db_session: Session, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GPU1-FIX: the run's log says which caps it ran under (MiB)."""
+    monkeypatch.setenv("MASK_GPU_MEM_BUDGET_MB", "10240")
+    raw = _Raw(tmp_path / "raw")
+    events: list[dict[str, Any]] = []
+    rt = _runtime(db_session, tmp_path, raw, backend=StubMattingBackend(), events=events)
+    mb.run_batch([raw.add(1)], mb.BatchConfig(), rt)
+    (budget,) = _events(events, "gpu_budget")
+    assert budget == {
+        "event": "gpu_budget",
+        "budget_mib": 10240,
+        "birefnet_limit_mib": 8192,
+        "isnet_limit_mib": 1024,
+    }
+
+
 def test_the_dry_run_touches_nothing(tmp_path: Path) -> None:
     raw = _Raw(tmp_path / "raw")
     items = [raw.add(n, rank=n % 3) for n in range(5)]
@@ -1228,6 +1246,18 @@ def test_main_refuses_a_malformed_work_list(
     code = mb.main(["run", "--worklist", str(wl), "--no-residential-check", "--dry-run"])
     assert code == 2
     assert "blob_sha256" in _refusal(capsys)
+
+
+def test_a_dry_run_refuses_an_invalid_gpu_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """GPU1-FIX S4: the pre-flight checks the budget, so a dry run catches a bad
+    value before any connection opens or the plan runs."""
+    monkeypatch.setenv("MASK_GPU_MEM_BUDGET_MB", "abc")
+    wl = _worklist_file(tmp_path, [])
+    code = mb.main(["run", "--worklist", str(wl), "--no-residential-check", "--dry-run"])
+    assert code == 2
+    assert "MASK_GPU_MEM_BUDGET_MB='abc'" in _refusal(capsys)
 
 
 def test_main_dry_run_prints_the_plan(
@@ -1401,6 +1431,13 @@ def test_build_backend_reads_the_weights_and_the_device(monkeypatch: pytest.Monk
     assert (backend.primary.device, backend.primary.cpu_threads) == ("auto", 2)
 
 
+def test_build_backend_refuses_an_invalid_gpu_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MASK_GPU_MEM_BUDGET_MB", "100")
+    args = mb._parser().parse_args(["run", "--worklist", "w"])
+    with pytest.raises(mb.Refused, match="MASK_GPU_MEM_BUDGET_MB.*10240"):
+        mb.build_backend(args)
+
+
 @pytest.mark.parametrize(("device", "gate_ok"), [("auto", True), ("cuda", False)])
 def test_main_wires_the_gpu_less_pass_to_device_auto_only(
     tmp_path: Path,
@@ -1565,14 +1602,30 @@ def test_memory_another_process_freed_lowers_the_reference() -> None:
     assert gate.check().ok is False
 
 
+CARD_TOTAL_MIB = 12282  # the RTX 4070 Ti under WSL, as nvidia-smi reports it
+
+
+def test_the_own_bound_can_fire_on_the_real_card() -> None:
+    """GPU1-FIX: a bound at or above the card's own total could never be exceeded
+    by a real reading, so the another-consumer gate would be dead."""
+    assert mb.OWN_MAX_MIB == 8192 + 2048 + 512  # the empirical bound, 10752
+    baseline = 300  # the desktop's own use
+    assert baseline + mb.OWN_MAX_MIB + mb.DEFAULT_GPU_GROWTH_MAX_MIB < CARD_TOTAL_MIB
+
+
 @pytest.mark.parametrize(("excess", "ok"), [(0, True), (512, True), (513, False)])
 def test_own_memory_beyond_the_caps_counts_as_another_consumer(excess: int, ok: bool) -> None:
     """A consumer that started while the model loaded is measured as ours; the
-    model cannot hold more than its arena caps (8 + 2 GiB) and ~0.5 GiB of
-    overhead, so the rest is someone else's."""
-    assert mb.OWN_MAX_MIB == 8192 + 2048 + 512
-    used = 300 + mb.OWN_MAX_MIB + excess
-    readings = iter(["0, 11900, 300, 12282"] + [f"0, {12282 - used}, {used}, 12282"] * 2)
+    models cannot hold more than ``OWN_MAX_MIB`` (the 8 + 2 GiB caps and 0.5 GiB of
+    overhead), so the rest is someone else's. Every reading is one the card can
+    give: used never exceeds its total."""
+    baseline = 300
+    used = baseline + mb.OWN_MAX_MIB + excess
+    assert used <= CARD_TOTAL_MIB
+    readings = iter(
+        [f"0, {CARD_TOTAL_MIB - baseline}, {baseline}, {CARD_TOTAL_MIB}"]
+        + [f"0, {CARD_TOTAL_MIB - used}, {used}, {CARD_TOTAL_MIB}"] * 2
+    )
     gate = mb.GpuGate(query=lambda: next(readings), samples=1, sleep=lambda s: None)
     gate.check()
     gate.mark_loading()

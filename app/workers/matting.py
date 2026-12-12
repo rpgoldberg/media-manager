@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import io
 import logging
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -47,8 +48,68 @@ logger = logging.getLogger(__name__)
 MATTING_DEVICES = ("cuda", "auto", "cpu")
 
 #: The CUDA execution provider options every GPU session shares; each model
-#: adds its own arena cap (``GPU_MEM_LIMIT``).
-CUDA_PROVIDER_OPTIONS: dict[str, Any] = {"device_id": 0}
+#: adds its own arena cap (``gpu_mem_limit``, its share of the total budget).
+#: ``kSameAsRequested`` grows an arena by the size asked for, not by doubling
+#: (onnxruntime's default ``kNextPowerOfTwo``), so an arena stops at what the
+#: model needs instead of rounding up to the next power of two.
+CUDA_PROVIDER_OPTIONS: dict[str, Any] = {
+    "device_id": 0,
+    "arena_extend_strategy": "kSameAsRequested",
+}
+
+#: The env var holding the GPU memory budget (MiB): the total of the sessions'
+#: arena caps (CUDA's own memory sits outside it) for every session the batch
+#: loads together; each session's ``gpu_mem_limit`` is its share.
+GPU_MEM_BUDGET_ENV = "MASK_GPU_MEM_BUDGET_MB"
+#: The default total (MiB): 12 GiB, which splits into today's 8/2/2 GiB caps, so
+#: the default changes no limit. Lower it only after a live peak measurement:
+#: BiRefNet failed at 6 and 7 GiB caps (MASK-BATCH-1), and the 11-05 run reached
+#: 11.2 GB of the 12.3 GB card with these caps.
+DEFAULT_GPU_MEM_BUDGET_MB = 12288
+#: BiRefNet's arena floor (bytes): it fails at 6 and 7 GiB caps and runs at 8 GiB
+#: (MASK-BATCH-1), so the budget never gives it less. The budget above this floor
+#: goes to the IS-Net donors, which run within 1 GiB each. A fixed floor, not a
+#: proportional share, keeps the knob useful below 12288 (a share would need the
+#: whole 12288 to reach 8 GiB) while no accepted budget can starve BiRefNet.
+BIREFNET_FLOOR_BYTES = 8 << 30
+#: The IS-Net donors one run loads beside BiRefNet, and the least one needs.
+_DONORS = 2
+_DONOR_MIN_BYTES = 1 << 30
+#: The smallest total (MiB) that loads every model: BiRefNet's floor plus the
+#: donors' minimum (10240).
+MIN_GPU_MEM_BUDGET_MB = (BIREFNET_FLOOR_BYTES + _DONORS * _DONOR_MIN_BYTES) >> 20
+#: The largest total (MiB): today's caps, whose 12,288 MiB already exceed the
+#: 12,282 MiB card; a larger budget only raises caps the card cannot back.
+MAX_GPU_MEM_BUDGET_MB = DEFAULT_GPU_MEM_BUDGET_MB
+_BOUNDS = f"minimum {MIN_GPU_MEM_BUDGET_MB}, maximum {MAX_GPU_MEM_BUDGET_MB} MiB"
+
+
+def gpu_mem_budget_mb() -> int:
+    """The total GPU budget in MiB from ``MASK_GPU_MEM_BUDGET_MB`` (default
+    ``DEFAULT_GPU_MEM_BUDGET_MB``); ValueError unless it is plain ASCII digits
+    between ``MIN_GPU_MEM_BUDGET_MB`` and ``MAX_GPU_MEM_BUDGET_MB``."""
+    raw = os.environ.get(GPU_MEM_BUDGET_ENV)
+    if raw is None or raw.strip() == "":
+        return DEFAULT_GPU_MEM_BUDGET_MB
+    digits = raw.strip()
+    # int() also takes '+10240', '10_240' and non-ASCII digits; refuse them.
+    if not (digits.isascii() and digits.isdigit()):
+        raise ValueError(f"{GPU_MEM_BUDGET_ENV}={raw!r} is not a whole number of MiB ({_BOUNDS})")
+    value = int(digits)
+    if value < MIN_GPU_MEM_BUDGET_MB:
+        raise ValueError(f"{GPU_MEM_BUDGET_ENV}={value} is too small to load a model: {_BOUNDS}")
+    if value > MAX_GPU_MEM_BUDGET_MB:
+        raise ValueError(f"{GPU_MEM_BUDGET_ENV}={value} is above today's caps: {_BOUNDS}")
+    return value
+
+
+def gpu_mem_limit(weight: int) -> int:
+    """The ``gpu_mem_limit`` (bytes) of a session whose model weighs ``weight``
+    (its class ``GPU_MEM_LIMIT``): BiRefNet (a weight of its floor or more) gets
+    ``BIREFNET_FLOOR_BYTES``; each IS-Net donor an equal share of the rest."""
+    if weight >= BIREFNET_FLOOR_BYTES:
+        return BIREFNET_FLOOR_BYTES
+    return ((gpu_mem_budget_mb() << 20) - BIREFNET_FLOOR_BYTES) // _DONORS
 
 
 class MattingBackend(ABC):
@@ -197,7 +258,8 @@ class BiRefNetMattingBackend(MattingBackend):
     #: MASK-BATCH-1): unbounded, BiRefNet's arena grows to the whole card and
     #: the base-keep pass spills into shared memory (~5.5 s per image instead
     #: of ~0.7 s); a 6 or 7 GiB cap fails (one decoder tensor is 784 MiB);
-    #: 8 GiB runs, with the same masks as unbounded.
+    #: 8 GiB runs, with the same masks as unbounded. The session's limit is
+    #: ``gpu_mem_limit``: ``BIREFNET_FLOOR_BYTES`` at every accepted budget.
     GPU_MEM_LIMIT: ClassVar[int] = 8 << 30
     #: ImageNet normalization stats used by the model's own preprocessor.
     MEAN = (0.485, 0.456, 0.406)
@@ -230,7 +292,7 @@ class BiRefNetMattingBackend(MattingBackend):
 
     def cuda_provider_options(self) -> dict[str, Any]:
         """This model's CUDA execution provider options."""
-        return {**CUDA_PROVIDER_OPTIONS, "gpu_mem_limit": self.GPU_MEM_LIMIT}
+        return {**CUDA_PROVIDER_OPTIONS, "gpu_mem_limit": gpu_mem_limit(self.GPU_MEM_LIMIT)}
 
     def load(self) -> None:
         self._get_session()
@@ -418,7 +480,9 @@ class IsNetMattingBackend(BiRefNetMattingBackend):
 
     name: ClassVar[str] = "isnet"
     #: Measured (MASK-BATCH-1): an IS-Net session runs within a 1 GiB arena;
-    #: 2 GiB leaves room, and adds nothing to the measured peak.
+    #: 2 GiB leaves room, and adds nothing to the measured peak. The session's
+    #: limit is ``gpu_mem_limit``: half of ``MASK_GPU_MEM_BUDGET_MB`` less
+    #: BiRefNet's 8 GiB (2 GiB at the default 12288).
     GPU_MEM_LIMIT: ClassVar[int] = 2 << 30
 
     def _preprocess(self, image: Image.Image) -> np.ndarray:
