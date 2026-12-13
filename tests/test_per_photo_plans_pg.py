@@ -21,8 +21,9 @@ MEDIADB (U12a): the PLAN GUARD for the display lane and the replay as well
 -- the seeder's whole seed of one original, the sync's report, enqueue and
 purge, the replay's plan and its per-chunk reads -- at prod's planner cost
 (random_page_cost 4) and at U5's (1.1). A whole read is allowed only where
-REGISTRY names it (a per-run read, with why, and until when: an entry past
-its date warns in every run until someone looks again), never in the checker.
+plan_guard.REGISTRY names it (a per-run read, with why, and until when: an
+entry past its date fails the suite until someone looks again), never in
+the checker.
 And the seeder's transactions are short: no session of it sits idle inside
 one across its bucket calls (M-1).
 """
