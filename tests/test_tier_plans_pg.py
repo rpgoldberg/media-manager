@@ -3,8 +3,8 @@ tier_parents) and the plans of every lookup the tiers add.
 
 THE PLANS. The origin judges a tier on every request, and the lane reads the
 registry and the ledger for every parent, so each of those reads must be an
-index probe at prod scale: the MASKRATE plan guard (test_per_photo_plans_pg)
-run over the tier lookups, on its ROWS-scale fill plus five rungs for every
+index probe at prod scale: the MASKRATE plan guard (plan_guard; the plan
+tests carry the plan_guard marker) run over the tier lookups, on its ROWS-scale fill plus five rungs for every
 public object (2.9 M tier rows) and a ledger row for each (576 k), at prod's
 planner cost and at U5's. Hosts without docker skip.
 
@@ -50,7 +50,7 @@ from sqlalchemy import create_engine, inspect, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
-import test_per_photo_plans_pg as plans
+import plan_guard as plans
 from test_migration_chain_replay import (  # noqa: F401  (fixtures)
     REPO_ROOT,
     _run_alembic,
@@ -119,10 +119,10 @@ def _unprobed(pg: sessionmaker[Session], run: Any, used: set[str]) -> list[str]:
     """The whole-table reads among the statements ``run(db)`` sends, at both
     planner costs; ``used`` collects the indexes probed."""
     with pg() as db:
-        statements = plans._captured(db.get_bind(), lambda: run(db))
+        statements = plans.captured(db.get_bind(), lambda: run(db))
         db.rollback()
     assert statements
-    return plans._guarded(pg, statements, used)
+    return plans.guarded(pg, statements, used)
 
 
 # --------------------------------------------------------------------------
@@ -130,6 +130,7 @@ def _unprobed(pg: sessionmaker[Session], run: Any, used: set[str]) -> list[str]:
 # --------------------------------------------------------------------------
 
 
+@pytest.mark.plan_guard
 def test_the_fill_is_at_prod_scale(pg: sessionmaker[Session]) -> None:
     with pg() as db:
         tiers = db.execute(text("SELECT count(*) FROM public_tiers")).scalar_one()
@@ -140,6 +141,7 @@ def test_the_fill_is_at_prod_scale(pg: sessionmaker[Session]) -> None:
     assert tiers >= 2_000_000 and ledger >= 500_000 and 20 <= refused <= 1000
 
 
+@pytest.mark.plan_guard
 def test_the_guard_knows_the_tier_tables() -> None:
     assert {"public_tiers", "tier_parents"} <= set(plans.MEDIA_TABLES)
 
@@ -150,6 +152,7 @@ def _served(db: Session, sha: str) -> tuple[str, int] | None:
     return None if row is None else (row.parent_sha256, row.long_edge_px)
 
 
+@pytest.mark.plan_guard
 @pytest.mark.parametrize("kind", ["copy", "mask"])
 def test_the_origins_judgment_of_a_tier_probes_every_table(
     pg: sessionmaker[Session], kind: str
@@ -173,6 +176,7 @@ def test_the_origins_judgment_of_a_tier_probes_every_table(
         assert "figure_galleries.ix_figure_galleries_image_id" in used
 
 
+@pytest.mark.plan_guard
 def test_a_tier_of_a_soft_deleted_image_is_judged_by_probes_too(
     pg: sessionmaker[Session],
 ) -> None:
@@ -183,6 +187,7 @@ def test_a_tier_of_a_soft_deleted_image_is_judged_by_probes_too(
     assert found == [None]
 
 
+@pytest.mark.plan_guard
 def test_a_miss_reads_one_index_and_nothing_else(pg: sessionmaker[Session]) -> None:
     used: set[str] = set()
     found: list[Any] = []
@@ -190,6 +195,7 @@ def test_a_miss_reads_one_index_and_nothing_else(pg: sessionmaker[Session]) -> N
     assert found == [None] and used == {"public_tiers.ix_public_tiers_sha256"}
 
 
+@pytest.mark.plan_guard
 def test_registering_a_tier_probes_the_three_registries(pg: sessionmaker[Session]) -> None:
     used: set[str] = set()
     parent = _sha("copy:2")
@@ -218,7 +224,7 @@ def _real_pair(
     db: Session, store: LocalObjectStore, label: str, picture: bytes | None = None
 ) -> tuple[str, str]:
     """A real clean copy and a real published mask of it, as rows and bytes."""
-    clean = plans._seed(db, store, picture or plans._png(label), label)
+    clean = plans.seed_photo(db, store, picture or plans.png(label), label)
     alpha = np.zeros((clean.height, clean.width), dtype=np.uint8)
     alpha[8:40, 8:30] = 255
     mask = encode_mask_png(alpha)
@@ -248,6 +254,7 @@ def _real_pair(
     return clean.sha256, mask_sha
 
 
+@pytest.mark.plan_guard
 def test_minting_a_parent_probes_the_ledger_the_registry_and_the_masks(
     pg: sessionmaker[Session], tmp_path: Path
 ) -> None:
@@ -273,6 +280,7 @@ def test_minting_a_parent_probes_the_ledger_the_registry_and_the_masks(
     }
 
 
+@pytest.mark.plan_guard
 def test_the_refused_parents_are_paged_on_the_ledgers_state_index(
     pg: sessionmaker[Session],
 ) -> None:
@@ -290,6 +298,7 @@ def test_the_refused_parents_are_paged_on_the_ledgers_state_index(
     assert used == {"tier_parents.ix_tier_parents_state"}
 
 
+@pytest.mark.plan_guard
 def test_every_tier_index_is_one_some_lookup_uses(pg: sessionmaker[Session]) -> None:
     """No index of the two tables is written for nothing: each is the one a
     lookup above probes (and the parents' cascade deletes by the two keys)."""

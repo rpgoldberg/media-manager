@@ -74,6 +74,9 @@ exclude = ["migrations/", "alembic.ini"]
 # pipeline threads): the thread method dumps every thread's stack and exits.
 timeout = 120
 timeout_method = "thread"
+markers = [
+    "plan_guard: the media-table plan guard (tests/plan_guard.py); run alone with -m plan_guard",
+]
 
 [tool.coverage.run]
 # Generated in the build from the pinned proto (scripts/gen_spine_stubs.py).

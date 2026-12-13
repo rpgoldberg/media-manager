@@ -29,24 +29,14 @@ one across its bucket calls (M-1).
 
 from __future__ import annotations
 
-import contextlib
 import datetime as dt
 import hashlib
-import io
-import os
-import re
 import shutil
-import string
-import subprocess
-import sys
 import threading
 import time
 import uuid
-import warnings
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -75,192 +65,39 @@ from app.workers.mask_job import (
     original_settled,
     settle_clean_copy,
 )
-from app.workers.mask_policy import ImageOrigin
 from app.workers.mask_seed import (
     picture_keys,
-    seed_clean_image,
     seed_footprint,
-    seed_with_retry,
 )
 from app.workers.matting import StubMattingBackend
 from app.workers.raw_source import ReadOnlyStore
-from PIL import Image
-from PIL.PngImagePlugin import PngInfo
-from sqlalchemy import Engine, Select, create_engine, event, func, or_, select, text
+from sqlalchemy import Select, create_engine, func, or_, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
+from plan_guard import (
+    UNBOUNDED,
+    URLS,
+    captured,
+    filled_postgres,
+    guarded,
+    png,
+    reads,
+    seed_photo,
+    walks,
+)
 from spine_fakes import serve
 from test_display_copy import GRANTS
 from test_display_feed import QueueSpine
-from test_migration_chain_replay import _run_alembic
 
 pytestmark = [
+    pytest.mark.plan_guard,
     pytest.mark.skipif(shutil.which("docker") is None, reason="needs docker"),
     pytest.mark.timeout(600),  # the first test fills the tables (its fixture's setup)
 ]
 
-IMAGE = "postgres:17-alpine"
-#: seconds the container lives at most (the module takes a few minutes)
-LIFETIME = 1800
-#: a throwaway server: nothing it writes needs to survive a crash
-THROWAWAY = [
-    *("-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off"),
-    *("-c", "shared_buffers=512MB", "-c", "max_wal_size=8GB"),
-]
-#: the shared VM's bound on a test's container (as every measurement here)
-LIMITS = ["--memory=2g", "--memory-swap=2g", "--pids-limit=512"]
-#: the harness's sessions run with no statement or idle limit of their own
-UNBOUNDED = "-c statement_timeout=0 -c idle_in_transaction_session_timeout=0"
-#: each filled engine's URL (a second engine on the same server, as the code's own)
-URLS: dict[Engine, str] = {}
-#: rows per media table (images, image_versions, public_objects' copies,
-#: figure_galleries; image_masks 19 in 20 of them; public_object_images more)
-ROWS = 320_000
-
-#: The media tables a per-photo query may only probe.
-MEDIA_TABLES = (
-    "images",
-    "image_versions",
-    "public_objects",
-    "public_object_images",
-    "image_masks",
-    "figure_galleries",
-    "display_originals",
-    "display_depictions",
-    # IMGREND (tests/test_tier_plans_pg.py runs this guard over the tier lookups)
-    "public_tiers",
-    "tier_parents",
-)
-
-#: The display queue holds every image's original, 1 in 40 pending (1 in 80
-#: of those still claimed), one depiction each (unlinked while pending).
-#: Every 25th image is a second capture of the copy before it (multi-hop
-#: links); 1 image in 97 soft-deleted, 1 gallery link in 89; 19 copies in 20
-#: settled at this mask version (16 ok with a registered mask, 1 failed, 2
-#: ineligible), the 20th not yet.
-FILL = """
-INSERT INTO images (sha256, pixel_sha256, mime, width, height, bytes, storage_key,
-                    created_at, deleted_at)
-  SELECT encode(sha256(convert_to('img:' || g, 'UTF8')), 'hex'),
-         encode(sha256(convert_to('px:' || g, 'UTF8')), 'hex'),
-         'image/jpeg', 4000, 3000, 2000000, 'orig/' || g, now(),
-         CASE WHEN g % 97 = 0 THEN now() END
-  FROM generate_series(1, $rows) g;
-INSERT INTO image_versions (image_id, version_no, derived_from_version, transform_spec,
-                            mime, storage_key, visibility, age_rating, created_at)
-  SELECT id, 2, 1, '{}', 'image/jpeg', 'clean/' || id, 'public', 0, now() FROM images;
-INSERT INTO public_objects (sha256, kind, mime, bytes, width, height, storage_key,
-                            image_version_id, pixel_sha256, own_pixel_sha256, created_at)
-  SELECT encode(sha256(convert_to('copy:' || v.image_id, 'UTF8')), 'hex'), 'sanitized',
-         'image/jpeg', 1, 1, 1, 'copy/' || v.image_id, v.id, i.pixel_sha256,
-         encode(sha256(convert_to('own:' || v.image_id, 'UTF8')), 'hex'), now()
-  FROM image_versions v JOIN images i ON i.id = v.image_id;
-INSERT INTO public_object_images (sha256, image_id)
-  SELECT p.sha256, v.image_id FROM public_objects p
-  JOIN image_versions v ON v.id = p.image_version_id;
-INSERT INTO public_object_images (sha256, image_id)
-  SELECT p.sha256, v.image_id + 1 FROM public_objects p
-  JOIN image_versions v ON v.id = p.image_version_id
-  WHERE v.image_id % 25 = 0 AND v.image_id < $rows;
-INSERT INTO public_objects (sha256, kind, mime, bytes, width, height, storage_key, created_at)
-  SELECT encode(sha256(convert_to('mask:' || g, 'UTF8')), 'hex'), 'mask', 'image/png',
-         1, 1, 1, 'mask/' || g, now()
-  FROM generate_series(1, $rows) g WHERE g % 20 BETWEEN 1 AND 16;
-INSERT INTO image_masks (source_sha256, pipeline_version, status, mask_sha256,
-                         created_at, updated_at)
-  SELECT encode(sha256(convert_to('copy:' || g, 'UTF8')), 'hex'), '$version',
-         CASE WHEN g % 20 BETWEEN 1 AND 16 THEN 'ok'
-              WHEN g % 20 = 17 THEN 'failed' ELSE 'ineligible' END,
-         CASE WHEN g % 20 BETWEEN 1 AND 16
-              THEN encode(sha256(convert_to('mask:' || g, 'UTF8')), 'hex') END,
-         now(), now()
-  FROM generate_series(1, $rows) g WHERE g % 20 <> 0;
-INSERT INTO figure_galleries (figure_id, source_url, image_id, position, source,
-                              created_at, updated_at, deleted_at)
-  SELECT 'fig-' || (id / 4), 'https://a.example/' || id || '.jpg', id, 0,
-         CASE WHEN id % 3 = 0 THEN 'amiami' ELSE 'mfc' END, now(), now(),
-         CASE WHEN id % 89 = 0 THEN now() END
-  FROM images;
-INSERT INTO display_originals (origin_sha256, storage_key, codec, first_seen_at, state,
-                               attempts, claimed_until, force_seed, created_at, updated_at)
-  SELECT encode(sha256(convert_to('img:' || g, 'UTF8')), 'hex'), 'raw/' || g, 'identity',
-         now() - g * interval '1 second',
-         CASE WHEN g % 40 = 0 THEN 'pending' WHEN g % 97 = 1 THEN 'stuck' ELSE 'seeded' END,
-         0, CASE WHEN g % 80 = 0 THEN now() + interval '1 hour' END, false, now(), now()
-  FROM generate_series(1, $rows) g;
-INSERT INTO display_depictions (product_image_id, origin_sha256, product_id, origin_url,
-                                source_site, first_seen_at, linked_at, reported_at, enqueued_at)
-  SELECT md5('pi:' || g)::uuid::text, encode(sha256(convert_to('img:' || g, 'UTF8')), 'hex'),
-         md5('prod:' || (g / 4))::uuid::text, 'https://a.example/' || g || '.jpg', 'mfc',
-         now() - g * interval '1 second',
-         CASE WHEN g % 40 <> 0 THEN now() END, CASE WHEN g % 40 <> 0 THEN now() END, now()
-  FROM generate_series(1, $rows) g;
-ANALYZE;
-"""
-
 
 def _sha(label: str) -> str:
     return hashlib.sha256(label.encode()).hexdigest()
-
-
-@contextlib.contextmanager
-def filled_postgres() -> Iterator[sessionmaker[Session]]:
-    """A disposable postgres:17 (removed by its container id), migrated to
-    head and filled (FILL). It shuts itself down after LIFETIME seconds, so
-    a run killed before its teardown (pytest-timeout exits the process)
-    leaves no container behind (--rm removes it once it stops)."""
-    started = subprocess.run(
-        ["docker", "run", "-d", "--rm", "-e", "POSTGRES_PASSWORD=postgres", *LIMITS]
-        + ["-p", "127.0.0.1::5432", "--entrypoint", "timeout", IMAGE]
-        + ["-s", "INT", str(LIFETIME), "docker-entrypoint.sh", "postgres", *THROWAWAY],
-        capture_output=True,
-        text=True,
-    )
-    if started.returncode != 0:
-        pytest.skip(f"could not start postgres: {started.stderr}")
-    container = started.stdout.strip()
-    if log := os.environ.get("PG_TEST_CONTAINER_LOG"):  # the operator's: what to remove by id
-        with open(log, "a") as out:
-            out.write(f"{container}\n")
-    try:
-        port = (
-            subprocess.run(
-                ["docker", "port", container, "5432/tcp"],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            .stdout.split()[0]
-            .rsplit(":", 1)[-1]
-        )
-        url = f"postgresql+psycopg2://postgres:postgres@127.0.0.1:{port}/postgres"
-        # the harness's own sessions: a limit the database sets (U5, later)
-        # bounds the code under test, never the fill or the EXPLAINs
-        engine = create_engine(url, pool_size=4, connect_args={"options": UNBOUNDED})
-        deadline = time.monotonic() + 60
-        while True:
-            try:
-                with engine.connect() as conn:
-                    conn.execute(text("SELECT 1"))
-                break
-            except Exception:
-                if time.monotonic() > deadline:
-                    raise
-                time.sleep(0.5)
-        up = _run_alembic("upgrade", "head", database_url=url)
-        assert up.returncode == 0, up.stdout + up.stderr
-        URLS[engine] = url
-        with engine.begin() as conn:
-            conn.exec_driver_sql("SET LOCAL session_replication_role = replica")  # no FK checks
-            # no parameters: the driver passes the SQL's % (modulo) through as it is
-            conn.execution_options(no_parameters=True).exec_driver_sql(
-                string.Template(FILL).substitute(rows=ROWS, version=MASK_PIPELINE_VERSION)
-            )
-        yield sessionmaker(bind=engine, expire_on_commit=False)
-        engine.dispose()
-        URLS.pop(engine, None)
-    finally:
-        subprocess.run(["docker", "rm", "-f", container], capture_output=True, text=True)
 
 
 @pytest.fixture(scope="module")
@@ -269,249 +106,11 @@ def pg() -> Iterator[sessionmaker[Session]]:
         yield factory
 
 
-# --------------------------------------------------------------------------
-# the plan check
-# --------------------------------------------------------------------------
-
-
-def _captured(engine: Engine, run: Callable[[], Any]) -> list[tuple[str, Any]]:
-    """Every statement ``run`` sends through ``engine``, with its parameters."""
-    statements: list[tuple[str, Any]] = []
-
-    def record(*args: Any) -> None:
-        statements.append((args[2], args[3]))  # (conn, cursor, statement, parameters, ...)
-
-    event.listen(engine, "before_cursor_execute", record)
-    try:
-        run()
-    finally:
-        event.remove(engine, "before_cursor_execute", record)
-    return statements
-
-
-def _leading_column(conn: Any, index: str) -> str:
-    return str(
-        conn.exec_driver_sql(
-            "SELECT a.attname FROM pg_index i JOIN pg_attribute a"
-            " ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]"
-            " WHERE i.indexrelid = %(ix)s::regclass",
-            {"ix": index},
-        ).scalar_one()
-    )
-
-
-def _whole_reads(conn: Any, node: dict[str, Any], used: set[str]) -> list[tuple[str, str]]:
-    """Each read of a MEDIA_TABLES table in the plan ``node`` that is no index
-    probe bounded on the index's leading column: a Seq Scan (parallel or
-    not), or an index walked whole (no Index Cond, or one on a later
-    column), as (the read, its table). ``used`` collects the indexes
-    probed, as ``table.index``."""
-    found: list[tuple[str, str]] = []
-    table = node.get("Relation Name")
-    if table in MEDIA_TABLES and node["Node Type"] != "ModifyTable":  # an UPDATE's target
-        probes = [node] if "Index Name" in node else []
-        stack = [] if probes else list(node.get("Plans", []))
-        while stack:  # a Bitmap Heap Scan reads through its Bitmap Index Scans
-            child = stack.pop()
-            probes += [child] if child["Node Type"] == "Bitmap Index Scan" else []
-            stack += child.get("Plans", [])
-        bounded = bool(probes)
-        for probe in probes:
-            column = _leading_column(conn, probe["Index Name"])
-            bounded &= bool(re.search(rf"\(\(?{column}\b", probe.get("Index Cond", "")))
-            used.add(f"{table}.{probe['Index Name']}")
-        if not bounded:
-            read = f"{node['Node Type']} on {table} {node.get('Index Name', '')}".strip()
-            found.append((read, table))
-    for child in node.get("Plans", []):
-        found += _whole_reads(conn, child, used)
-    return found
-
-
-def _reads(
-    factory: sessionmaker[Session],
-    statements: list[tuple[str, Any]],
-    used: set[str],
-    cost: str | None = None,
-) -> list[tuple[str, str, str]]:
-    """(the read, its table, its statement) for each whole-table read of
-    every SELECT, UPDATE and DELETE among ``statements``, planned at
-    random_page_cost ``cost`` (None: the server's, prod's 4)."""
-    walked: list[tuple[str, str, str]] = []
-    with factory() as db:
-        conn = db.connection()
-        if cost is not None:
-            conn.exec_driver_sql(f"SET LOCAL random_page_cost = {float(cost)}")
-        for statement, parameters in statements:
-            if not statement.lstrip().upper().startswith(("SELECT", "UPDATE", "DELETE")):
-                continue
-            explained = conn.exec_driver_sql(
-                "EXPLAIN (FORMAT JSON) " + statement, parameters
-            ).scalar_one()
-            flat = " ".join(statement.split())
-            walked += [
-                (read, table, flat)
-                for read, table in _whole_reads(conn, explained[0]["Plan"], used)
-            ]
-    return walked
-
-
-def _walks(
-    factory: sessionmaker[Session], statements: list[tuple[str, Any]], used: set[str]
-) -> list[str]:
-    """The whole-table reads of every SELECT, UPDATE and DELETE among
-    ``statements``, each named with its statement."""
-    return [f"{read}: {statement}" for read, _table, statement in _reads(factory, statements, used)]
-
-
-# --------------------------------------------------------------------------
-# U12a: the registry of whole reads the guard allows, and the guard
-# --------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class Allowed:
-    """A whole read one statement may make: PER RUN, never per photo."""
-
-    #: the statement, whitespace collapsed, as re.search finds it
-    statement: str
-    #: the tables it may read whole
-    tables: frozenset[str]
-    why: str
-    #: looked at again by then: past it, every run warns until someone does
-    until: dt.date
-
-
-class RegistryOverdue(UserWarning):
-    """A REGISTRY entry past its date: look at its whole read again."""
-
-
-#: Prod scale, Nov 2026: display_originals 233 k rows (143 MB), display_depictions
-#: 238 k (138 MB), cached; the whole media DB a few GB. Each entry is ONE read
-#: per run (a sync every 15 minutes, a replay by hand), never one per photo.
-_LOOK_AGAIN = dt.date(2027, 2, 4)
-_QUEUE = frozenset({"display_originals", "display_depictions"})
-REGISTRY: tuple[Allowed, ...] = (
-    Allowed(
-        r"^SELECT count\(distinct\(display_depictions\.origin_sha256\)\) .*"
-        r"display_depictions\.outcome = .* display_depictions\.reported_at >= ",
-        frozenset({"display_depictions"}),
-        "the REPORT's daily cap on FAILED reports: once per sync; no index on outcome",
-        _LOOK_AGAIN,
-    ),
-    Allowed(
-        r"^SELECT display_depictions\.product_image_id, .* FROM display_depictions"
-        r" JOIN display_originals .* WHERE display_depictions\.reported_at IS NULL",
-        frozenset({"display_originals"}),
-        "the REPORT's read of what is ready (LIMIT report_limit): once per sync, a hash"
-        " join over the queue's originals",
-        _LOOK_AGAIN,
-    ),
-    Allowed(
-        r"^UPDATE display_originals SET state=.* WHERE display_originals\.state = .*"
-        r"EXISTS \(SELECT display_depictions\.product_image_id .*\.linked_at IS NULL",
-        _QUEUE,
-        "_relink: seeded originals with an unlinked depiction, once per sync",
-        _LOOK_AGAIN,
-    ),
-    Allowed(
-        r"^DELETE FROM display_originals WHERE display_originals\.state IN .* NOT \(EXISTS",
-        _QUEUE,
-        "the PURGE of originals no depiction names, once per sync",
-        _LOOK_AGAIN,
-    ),
-    Allowed(
-        r"^SELECT public_objects\.sha256 FROM public_objects LEFT OUTER JOIN image_versions",
-        frozenset({"public_objects", "image_versions", "images", "public_object_images"}),
-        "the replay's _dead_copies: one query per run (2.2 s at prod scale)",
-        _LOOK_AGAIN,
-    ),
-    Allowed(
-        r"^SELECT public_objects\.sha256, image_versions\.image_id FROM public_objects"
-        r" JOIN image_versions",
-        frozenset({"public_objects", "image_versions"}),
-        "the replay's index (load_plan): every clean copy, streamed, once per run",
-        _LOOK_AGAIN,
-    ),
-    Allowed(
-        r"^SELECT public_object_images\.sha256, public_object_images\.image_id"
-        r" FROM public_object_images JOIN public_objects",
-        frozenset({"public_object_images", "public_objects"}),
-        "the replay's index (load_plan): every capture link, streamed, once per run",
-        _LOOK_AGAIN,
-    ),
-    Allowed(
-        r"^SELECT images\.id, images\.sha256 FROM images$",
-        frozenset({"images"}),
-        "the replay's index (load_plan): every original, streamed, once per run",
-        _LOOK_AGAIN,
-    ),
-    Allowed(
-        r"^SELECT image_masks\.id, image_masks\.source_sha256, image_masks\.status,"
-        r" image_masks\.mask_sha256 FROM image_masks",
-        frozenset({"image_masks"}),
-        "the replay's index (load_plan): every mask row, streamed, once per run",
-        _LOOK_AGAIN,
-    ),
-)
-
-
-def _allowed(read: tuple[str, str, str]) -> bool:
-    _read, table, statement = read
-    return any(
-        table in entry.tables and re.search(entry.statement, statement) for entry in REGISTRY
-    )
-
-
-#: The planner costs the guard plans at: prod's today and U5's (NVMe).
-COSTS = ("4", "1.1")
-
-
-def _guarded(
-    factory: sessionmaker[Session], statements: list[tuple[str, Any]], used: set[str]
-) -> list[str]:
-    """Every whole read among ``statements`` at either planner cost that no
-    REGISTRY entry allows, named with its cost and statement."""
-    return sorted(
-        {
-            f"rpc {cost}: {read}: {statement}"
-            for cost in COSTS
-            for read, table, statement in _reads(factory, statements, used, cost)
-            if not _allowed((read, table, statement))
-        }
-    )
-
-
-def _png(label: str, note: str | None = None) -> bytes:
-    """A small picture of its own per ``label``; ``note`` makes other bytes
-    of the same pixels (a second capture)."""
-    shade = int(_sha(label)[:6], 16)
-    picture = Image.new("RGB", (48, 64), (shade % 256, shade // 256 % 256, shade // 65536))
-    picture.putpixel((3, 5), (255 - shade % 256, 0, 0))
-    out = io.BytesIO()
-    info = PngInfo()
-    if note is not None:
-        info.add_text("Comment", note)
-    picture.save(out, format="PNG", pnginfo=info)
-    return out.getvalue()
-
-
 class _Model(StubMattingBackend):
     """The stub's arithmetic standing in for a mask MODEL (publishes)."""
 
     name = "stub-model"
     publishes_masks = True
-
-
-def _seed(db: Session, store: LocalObjectStore, data: bytes, n: str) -> PublicObject:
-    return seed_with_retry(
-        db,
-        store,
-        data,
-        origins=[ImageOrigin(url=f"https://a.example/plan-{n}.png", source="amiami")],
-        figure_id=f"plan-{n}",
-        seed=seed_clean_image,
-    )
 
 
 # --------------------------------------------------------------------------
@@ -525,8 +124,8 @@ def test_an_images_gallery_links_are_read_by_its_index(pg: sessionmaker[Session]
     used: set[str] = set()
     with pg() as db:
         image_id = db.execute(select(func.min(FigureGallery.image_id))).scalar_one()
-        statements = _captured(db.get_bind(), lambda: gallery_origins(db, image_id))
-    assert _walks(pg, statements, used) == []
+        statements = captured(db.get_bind(), lambda: gallery_origins(db, image_id))
+    assert walks(pg, statements, used) == []
     assert used == {"figure_galleries.ix_figure_galleries_image_id"}
 
 
@@ -540,14 +139,14 @@ def test_a_photos_candidate_check_probes_its_mask_and_captures(
     copy = _sha("copy:20")  # not yet settled
     with pg() as db:
         engine = db.get_bind()
-        statements = _captured(
+        statements = captured(
             engine,
             lambda: [
                 _candidates(db, after=None, page_size=1, redrive=redrive, only=(copy,))
                 for redrive in ((), ("failed",), ("failed", "ineligible"))
             ],
         )
-    assert _walks(pg, statements, used) == []
+    assert walks(pg, statements, used) == []
     assert {
         "image_masks.uq_image_mask_source_version",
         "public_object_images.public_object_images_pkey",
@@ -575,8 +174,8 @@ def test_a_photos_footprint_probes_every_table_it_reads(
     through public_object_images by the copy's sha and by the image."""
     used: set[str] = set()
     with pg() as db:
-        statements = _captured(db.get_bind(), lambda: seed_footprint(db, **keys()))
-    assert _walks(pg, statements, used) == []
+        statements = captured(db.get_bind(), lambda: seed_footprint(db, **keys()))
+    assert walks(pg, statements, used) == []
 
 
 # --------------------------------------------------------------------------
@@ -593,7 +192,7 @@ def test_the_batch_and_the_seeders_per_photo_reads_all_probe(
     for it (the withdraw judgment, its origins, its copies, the copy and
     appearance it reports): no statement walks a media table."""
     store = LocalObjectStore(tmp_path / "media")
-    first, second = _png("audit"), _png("audit", note="captured again")
+    first, second = png("audit"), png("audit", note="captured again")
     statements: list[tuple[str, Any]] = []
 
     def batch_one(db: Session, data: bytes, n: str) -> str:
@@ -601,7 +200,7 @@ def test_the_batch_and_the_seeders_per_photo_reads_all_probe(
         sha = hashlib.sha256(data).hexdigest()
         seed_footprint(db, shas={sha, keys.clean_sha256}, digests={keys.digest, keys.own_digest})
         original_settled(db, sha)
-        copy = _seed(db, store, data, n).sha256
+        copy = seed_photo(db, store, data, n).sha256
         backend = _Model()
         batch = open_mask_batch(db, backend_name=backend.name)
         settle_clean_copy(db, store, copy, backend=backend, batch=batch)
@@ -611,8 +210,8 @@ def test_the_batch_and_the_seeders_per_photo_reads_all_probe(
     with pg() as db:
         engine = db.get_bind()
         made: list[str] = []
-        statements += _captured(engine, lambda: made.append(batch_one(db, first, "1")))
-        statements += _captured(engine, lambda: made.append(batch_one(db, second, "2")))
+        statements += captured(engine, lambda: made.append(batch_one(db, first, "1")))
+        statements += captured(engine, lambda: made.append(batch_one(db, second, "2")))
         assert made[0] == made[1]  # the second capture has no copy of its own
         origin = hashlib.sha256(second).hexdigest()
         depiction = DisplayDepiction(
@@ -631,10 +230,10 @@ def test_the_batch_and_the_seeders_per_photo_reads_all_probe(
             copies.measured_appearance(db, made[0])
             mask_refusal(db, made[0])
 
-        statements += _captured(engine, seeder)
+        statements += captured(engine, seeder)
         db.rollback()
     used: set[str] = set()
-    assert _walks(pg, statements, used) == []
+    assert walks(pg, statements, used) == []
     assert "figure_galleries.ix_figure_galleries_image_id" in used
 
 
@@ -659,10 +258,10 @@ def test_the_seeders_claim_and_its_queue_reads_probe(
         results.append(dc._settle(db, original, result, now=now, max_attempts=3, hold_until=now))
 
     with pg() as db:
-        statements = _captured(db.get_bind(), lambda: one_photo(db))
+        statements = captured(db.get_bind(), lambda: one_photo(db))
     assert [r.reason for r in results] == ["missing_raw"]
     used: set[str] = set()
-    assert _walks(pg, statements, used) == []
+    assert walks(pg, statements, used) == []
     assert {
         "display_originals.ix_display_originals_state_seen",
         "display_depictions.ix_display_depictions_origin",
@@ -840,9 +439,11 @@ def test_the_footprint_is_the_one_the_or_join_found(
     original, copy, second capture and mask), unknown keys, and empty
     inputs: the same footprint as the OR join found."""
     store = LocalObjectStore(tmp_path / "media")
-    first, second = _png("footprint"), _png("footprint", note="again")
+    first, second = png("footprint"), png("footprint", note="again")
     with pg() as db:
-        made = [_seed(db, store, data, f"fp{n}").sha256 for n, data in enumerate((first, second))]
+        made = [
+            seed_photo(db, store, data, f"fp{n}").sha256 for n, data in enumerate((first, second))
+        ]
         # a cycle: copy:1003 behind image 1004 as well, copy:1004 behind image 1003
         db.execute(
             text(
@@ -883,7 +484,7 @@ def test_the_footprint_query_is_one_round_trip_a_turn(pg: sessionmaker[Session])
     """Each turn of the fixed point is ONE statement (the two probes in a
     UNION ALL), so the split costs the batch no round trip over its tunnel."""
     with pg() as db:
-        statements = _captured(
+        statements = captured(
             db.get_bind(),
             lambda: seed_footprint(db, shas={_sha("img:25")}, digests={_sha("px:25")}),
         )
@@ -941,37 +542,6 @@ def _one_seed(
     )
 
 
-def test_the_registry_is_current() -> None:
-    """Each allowed whole read says why; past its date it warns."""
-    today = dt.date.today()
-    for entry in REGISTRY:
-        assert entry.why.strip() and entry.tables <= set(MEDIA_TABLES), entry
-        if entry.until < today:
-            warnings.warn(
-                f"look again (due {entry.until}): {entry.statement}", RegistryOverdue, stacklevel=1
-            )
-
-
-def test_an_overdue_registry_entry_warns_and_fails_no_build(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The day after an entry's date: every PR's CI runs this module, so an
-    entry past its date asks for a look by a warning in the run's summary,
-    never by failing a build whatever the build changes (an unregistered
-    whole read still fails the guard)."""
-    later = _LOOK_AGAIN + dt.timedelta(days=1)
-
-    class _Later(dt.date):
-        @classmethod
-        def today(cls) -> dt.date:
-            return later
-
-    monkeypatch.setattr(sys.modules[__name__], "dt", SimpleNamespace(date=_Later))
-    with pytest.warns(UserWarning, match="look again") as warned:
-        test_the_registry_is_current()
-    assert len(warned) == len(REGISTRY)
-
-
 def test_the_seeders_whole_run_reads_probe_at_both_costs(
     pg: sessionmaker[Session], tmp_path: Path
 ) -> None:
@@ -983,11 +553,11 @@ def test_the_seeders_whole_run_reads_probe_at_both_costs(
     raw, media = LocalObjectStore(tmp_path / "raw"), LocalObjectStore(tmp_path / "media")
     lines: list[dict[str, Any]] = []
     with pg() as db:
-        _queued(db, raw, _png("guard-seed"), "seed")
-        statements = _captured(db.get_bind(), lambda: _one_seed(lambda: db, raw, media, lines))
+        _queued(db, raw, png("guard-seed"), "seed")
+        statements = captured(db.get_bind(), lambda: _one_seed(lambda: db, raw, media, lines))
     assert lines[-1]["event"] == "done" and lines[-1]["seeded"] == 1, lines  # no line of its own
     used: set[str] = set()
-    assert _guarded(pg, statements, used) == []
+    assert guarded(pg, statements, used) == []
     assert "display_originals.ix_display_originals_state_seen" in used
 
 
@@ -1012,10 +582,10 @@ def test_the_syncs_report_enqueue_and_purge_probe_at_both_costs(
                 emit=lines.append,
             )
 
-        statements = _captured(db.get_bind(), sync)
+        statements = captured(db.get_bind(), sync)
     assert lines[-1]["event"] == "done", lines
     used: set[str] = set()
-    assert _guarded(pg, statements, used) == []
+    assert guarded(pg, statements, used) == []
 
 
 def test_the_replays_per_batch_reads_probe_and_its_plan_reads_are_registered(
@@ -1028,19 +598,19 @@ def test_the_replays_per_batch_reads_probe_and_its_plan_reads_are_registered(
     with pg() as db:
         engine = db.get_bind()
         plans: list[Any] = []
-        index = _captured(engine, lambda: plans.append(load_plan(db, details=False)))
+        index = captured(engine, lambda: plans.append(load_plan(db, details=False)))
         assert _sha("copy:1") not in _dead_copies(db)
         batches = make_batches(plans[0], size=200)
         batch = batches[len(batches) // 2]
         copies_due = {plans[0].copy_of[o] for o in batch.origins}.union(batch.copies_due)
-        per_batch = _captured(engine, lambda: plans[0].load(db, copies_due))
+        per_batch = captured(engine, lambda: plans[0].load(db, copies_due))
         db.rollback()
     assert len(copies_due) > 100 and plans[0].copies
     used: set[str] = set()
-    assert _guarded(pg, per_batch, used) == []
+    assert guarded(pg, per_batch, used) == []
     assert "image_masks.uq_image_mask_source_version" in used
-    assert _reads(pg, index, set())  # the index does read whole tables: the registry's
-    assert _guarded(pg, index, set()) == []
+    assert reads(pg, index, set())  # the index does read whole tables: the registry's
+    assert guarded(pg, index, set()) == []
 
 
 class _Slow:
@@ -1075,7 +645,7 @@ def test_no_seeder_session_sits_idle_in_a_transaction_across_its_bucket(
     name = tdb.name_connections("plan-guard", "seed", uuid.uuid4().hex)
     raw, media = LocalObjectStore(tmp_path / "raw"), LocalObjectStore(tmp_path / "media")
     with pg() as db:
-        _queued(db, raw, _png("guard-idle"), "idle")
+        _queued(db, raw, png("guard-idle"), "idle")
     longest: list[float] = [0.0]
     seen: list[int] = [0]
     failed: list[BaseException] = []
