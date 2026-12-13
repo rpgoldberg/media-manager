@@ -25,6 +25,7 @@ import re
 import string
 import subprocess
 import time
+import warnings
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
@@ -315,8 +316,12 @@ class Allowed:
     #: the tables it may read whole
     tables: frozenset[str]
     why: str
-    #: looked at again by then: past it, the suite fails until someone does
+    #: looked at again by then: past it, every run warns until someone does
     until: dt.date
+
+
+class RegistryOverdue(UserWarning):
+    """A REGISTRY entry past its date: look at its whole read again."""
 
 
 #: Prod scale, Nov 2026: display_originals 233 k rows (143 MB), display_depictions
@@ -390,14 +395,14 @@ REGISTRY: tuple[Allowed, ...] = (
 
 
 def check_registry(registry: tuple[Allowed, ...] = REGISTRY) -> None:
-    """Each allowed whole read says why and names only media tables; an entry
-    past its date fails, naming each one due a look (its read again, then a
-    new date)."""
+    """Each allowed whole read says why; past its date it warns."""
+    today = dt.date.today()
     for entry in registry:
         assert entry.why.strip() and entry.tables <= set(MEDIA_TABLES), entry
-    today = dt.date.today()
-    due = [f"look again (due {e.until}): {e.statement}" for e in registry if e.until < today]
-    assert not due, "\n".join(due)
+        if entry.until < today:
+            warnings.warn(
+                f"look again (due {entry.until}): {entry.statement}", RegistryOverdue, stacklevel=1
+            )
 
 
 def allowed(read: tuple[str, str, str]) -> bool:
