@@ -40,10 +40,10 @@ from PIL.PngImagePlugin import PngInfo
 from sqlalchemy import Engine, create_engine, event, text
 from sqlalchemy.orm import Session, sessionmaker
 
-from test_migration_chain_replay import _run_alembic
+from test_migration_chain_replay import PG_IMAGE, _run_alembic
 
-#: prod's major (the media database lives on pg-spine, 17)
-IMAGE = "postgres:17-alpine"
+#: prod's major, the same image as the migration test's server
+IMAGE = PG_IMAGE
 #: seconds the container lives at most (the module takes a few minutes)
 LIFETIME = 1800
 #: a throwaway server: nothing it writes needs to survive a crash

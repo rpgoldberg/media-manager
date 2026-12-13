@@ -14,7 +14,7 @@ fresh-namespace deploy:
 
 0001 emits Postgres-only DDL (CREATE EXTENSION citext/pg_trgm, GIN trgm
 indexes), so SQLite cannot run the real chain end to end. These tests spin
-up a disposable postgres:16 container via the docker CLI for the duration
+up a disposable postgres:17 container (prod's major) via the docker CLI for the duration
 of the module; hosts without docker skip rather than fail.
 """
 
@@ -37,6 +37,10 @@ pytestmark = pytest.mark.skipif(
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+#: prod's PostgreSQL major (the media database lives on pg-spine)
+PROD_MAJOR = 17
+#: the disposable server every PG test here starts
+PG_IMAGE = f"postgres:{PROD_MAJOR}-alpine"
 
 
 def _run_alembic(*args: str, database_url: str) -> subprocess.CompletedProcess[str]:
@@ -53,7 +57,7 @@ def _run_alembic(*args: str, database_url: str) -> subprocess.CompletedProcess[s
 
 @pytest.fixture(scope="module")
 def pg_admin_url():
-    """Start a disposable postgres:16 container; yield an admin connection URL."""
+    """Start a disposable PG_IMAGE container; yield an admin connection URL."""
     name = f"im-migtest-{uuid.uuid4().hex[:8]}"
     started = subprocess.run(
         [
@@ -67,7 +71,7 @@ def pg_admin_url():
             "POSTGRES_PASSWORD=postgres",
             "-p",
             "127.0.0.1::5432",
-            "postgres:16",
+            PG_IMAGE,
         ],
         capture_output=True,
         text=True,
@@ -122,6 +126,19 @@ def empty_database_url(pg_admin_url: str):
     with admin_engine.connect() as conn:
         conn.execute(text(f'DROP DATABASE IF EXISTS "{dbname}" WITH (FORCE)'))
     admin_engine.dispose()
+
+
+def test_the_server_is_prods_major(pg_admin_url: str) -> None:
+    """The media database runs on pg-spine (fc-infra
+    nodes/fc-app-01/manifests/pg-spine.yaml imageName postgresql:17-bigm), so
+    every test that leans on this server replays the chain on 17."""
+    engine = create_engine(pg_admin_url)
+    try:
+        with engine.connect() as conn:
+            version = int(conn.execute(text("SHOW server_version_num")).scalar_one())
+    finally:
+        engine.dispose()
+    assert version // 10000 == PROD_MAJOR, version
 
 
 def test_full_chain_replays_on_empty_database(empty_database_url: str) -> None:

@@ -1,4 +1,4 @@
-"""SHOW1 on a real postgres:16 (the migration test's
+"""SHOW1 on a real postgres:17 (the migration test's
 disposable container, removed by name at module teardown): the claim's
 FOR UPDATE SKIP LOCKED (a mutant without it survives every SQLite test),
 the seed race between two seeders inside real transactions, a

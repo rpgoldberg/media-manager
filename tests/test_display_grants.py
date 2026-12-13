@@ -10,7 +10,7 @@ its CronJob's role gets (fc-infra ``media-grants``):
         sequences a seed draws from.
 
 Postgres checks every column a query names, so this runs on a real
-postgres:16 (docker; skipped without it), migrated to head."""
+postgres:17 (docker; skipped without it), migrated to head."""
 
 from __future__ import annotations
 

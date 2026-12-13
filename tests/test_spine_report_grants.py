@@ -3,7 +3,7 @@
 three tables, COLUMN grants on ``images`` (id, sha256, deleted_at) and
 ``image_versions`` (id, image_id, deleted_at), and its own ledger. Postgres
 checks column privileges on every column a query names, ``SELECT *`` inside
-an EXISTS included, so this runs on a real postgres:16 (docker; skipped
+an EXISTS included, so this runs on a real postgres:17 (docker; skipped
 without it), migrated to head."""
 
 from __future__ import annotations
