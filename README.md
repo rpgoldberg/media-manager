@@ -43,6 +43,10 @@ Coolify deploy tips:
 - Provision Postgres, Redis, and MinIO (or external S3) services; set env vars in the app.
 - Configure healthcheck on `/healthz`.
 
+Schema changes:
+
+- Adding a query, table, index or migration? Work through [`docs/SCHEMA-REVIEW.md`](docs/SCHEMA-REVIEW.md) first.
+
 Testing:
 
 - Run locally: `make test` (requires Python 3.12 + Poetry). Integration tests are skipped unless backing services are available.
