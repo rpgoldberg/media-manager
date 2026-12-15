@@ -26,6 +26,7 @@ from __future__ import annotations
 import io
 import logging
 import os
+import threading
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -47,15 +48,30 @@ logger = logging.getLogger(__name__)
 #: pattern); ``auto`` asks for CUDA and falls back to that lean CPU session.
 MATTING_DEVICES = ("cuda", "auto", "cpu")
 
-#: The CUDA execution provider options every GPU session shares; each model
-#: adds its own arena cap (``gpu_mem_limit``, its share of the total budget).
-#: ``kSameAsRequested`` grows an arena by the size asked for, not by doubling
-#: (onnxruntime's default ``kNextPowerOfTwo``), so an arena stops at what the
-#: model needs instead of rounding up to the next power of two.
-CUDA_PROVIDER_OPTIONS: dict[str, Any] = {
-    "device_id": 0,
-    "arena_extend_strategy": "kSameAsRequested",
-}
+#: The CUDA execution provider options every GPU session shares; with separate
+#: arenas each model adds its own arena cap (``gpu_mem_limit``, its share of the
+#: total budget). The arenas grow by onnxruntime's default doubling: with
+#: ``kSameAsRequested`` BiRefNet fails inside its 8 GiB cap on the first image
+#: (GPU-CAP, RTX 4070 Ti), and doubling runs it with the same masks.
+CUDA_PROVIDER_OPTIONS: dict[str, Any] = {"device_id": 0}
+
+#: The env var choosing the arenas (``GPU_ARENAS``): ``separate`` (default), one
+#: capped arena per session; ``shared``, ONE arena on onnxruntime's environment,
+#: capped at the budget, that every CUDA session allocates from. The models run
+#: one after another, so they reuse the same memory: BiRefNet plus both donors
+#: grew the card by 7,430-7,451 MiB on a shared arena against 9,461 MiB on
+#: separate ones, with the same masks byte for byte (GPU-CAP bench). onnxruntime
+#: cannot drop an environment's arena, so a shared one is held until the
+#: process exits: releasing the sessions frees nothing on the card.
+GPU_ARENA_ENV = "MASK_GPU_ARENA"
+GPU_ARENAS = ("separate", "shared")
+#: The smallest shared arena (MiB) that runs BiRefNet plus both donors: 7168 ran
+#: the 18 bench images; 6656, 6784 and 6912 failed in BiRefNet's decoder.
+SHARED_ARENA_MIN_MB = 7168
+#: The shared arena this process registered (MiB), or None: onnxruntime keeps one
+#: per environment for the process's life.
+_shared_arena_mib: int | None = None
+_shared_arena_lock = threading.Lock()
 
 #: The env var holding the GPU memory budget (MiB): the total of the sessions'
 #: arena caps (CUDA's own memory sits outside it) for every session the batch
@@ -81,35 +97,75 @@ MIN_GPU_MEM_BUDGET_MB = (BIREFNET_FLOOR_BYTES + _DONORS * _DONOR_MIN_BYTES) >> 2
 #: The largest total (MiB): today's caps, whose 12,288 MiB already exceed the
 #: 12,282 MiB card; a larger budget only raises caps the card cannot back.
 MAX_GPU_MEM_BUDGET_MB = DEFAULT_GPU_MEM_BUDGET_MB
-_BOUNDS = f"minimum {MIN_GPU_MEM_BUDGET_MB}, maximum {MAX_GPU_MEM_BUDGET_MB} MiB"
+
+
+def gpu_arena() -> str:
+    """``MASK_GPU_ARENA`` (one of ``GPU_ARENAS``, default ``separate``);
+    ValueError for anything else."""
+    raw = os.environ.get(GPU_ARENA_ENV)
+    mode = (raw or "").strip() or "separate"
+    if mode not in GPU_ARENAS:
+        raise ValueError(f"{GPU_ARENA_ENV}={raw!r} is not one of {', '.join(GPU_ARENAS)}")
+    return mode
 
 
 def gpu_mem_budget_mb() -> int:
     """The total GPU budget in MiB from ``MASK_GPU_MEM_BUDGET_MB`` (default
     ``DEFAULT_GPU_MEM_BUDGET_MB``); ValueError unless it is plain ASCII digits
-    between ``MIN_GPU_MEM_BUDGET_MB`` and ``MAX_GPU_MEM_BUDGET_MB``."""
+    between the arena mode's minimum (``MIN_GPU_MEM_BUDGET_MB`` separate,
+    ``SHARED_ARENA_MIN_MB`` shared) and ``MAX_GPU_MEM_BUDGET_MB``."""
+    mode = gpu_arena()
+    least = SHARED_ARENA_MIN_MB if mode == "shared" else MIN_GPU_MEM_BUDGET_MB
+    bounds = f"{GPU_ARENA_ENV}={mode}: minimum {least}, maximum {MAX_GPU_MEM_BUDGET_MB} MiB"
     raw = os.environ.get(GPU_MEM_BUDGET_ENV)
     if raw is None or raw.strip() == "":
         return DEFAULT_GPU_MEM_BUDGET_MB
     digits = raw.strip()
     # int() also takes '+10240', '10_240' and non-ASCII digits; refuse them.
     if not (digits.isascii() and digits.isdigit()):
-        raise ValueError(f"{GPU_MEM_BUDGET_ENV}={raw!r} is not a whole number of MiB ({_BOUNDS})")
+        raise ValueError(f"{GPU_MEM_BUDGET_ENV}={raw!r} is not a whole number of MiB ({bounds})")
     value = int(digits)
-    if value < MIN_GPU_MEM_BUDGET_MB:
-        raise ValueError(f"{GPU_MEM_BUDGET_ENV}={value} is too small to load a model: {_BOUNDS}")
+    if value < least:
+        raise ValueError(f"{GPU_MEM_BUDGET_ENV}={value} is too small to load a model: {bounds}")
     if value > MAX_GPU_MEM_BUDGET_MB:
-        raise ValueError(f"{GPU_MEM_BUDGET_ENV}={value} is above today's caps: {_BOUNDS}")
+        raise ValueError(f"{GPU_MEM_BUDGET_ENV}={value} is above today's caps: {bounds}")
     return value
 
 
 def gpu_mem_limit(weight: int) -> int:
-    """The ``gpu_mem_limit`` (bytes) of a session whose model weighs ``weight``
-    (its class ``GPU_MEM_LIMIT``): BiRefNet (a weight of its floor or more) gets
-    ``BIREFNET_FLOOR_BYTES``; each IS-Net donor an equal share of the rest."""
+    """The arena cap (bytes) a session whose model weighs ``weight`` (its class
+    ``GPU_MEM_LIMIT``) runs under. Separate arenas: BiRefNet (a weight of its
+    floor or more) gets ``BIREFNET_FLOOR_BYTES``; each IS-Net donor an equal
+    share of the rest. Shared: the one arena's cap, the whole budget."""
+    if gpu_arena() == "shared":
+        return gpu_mem_budget_mb() << 20
     if weight >= BIREFNET_FLOOR_BYTES:
         return BIREFNET_FLOOR_BYTES
     return ((gpu_mem_budget_mb() << 20) - BIREFNET_FLOOR_BYTES) // _DONORS
+
+
+def _register_shared_arena(ort: Any) -> None:
+    """Register the shared CUDA arena on onnxruntime's environment, once per
+    process, capped at the budget and growing by doubling (``arena_extend_strategy``
+    0). A second call reuses it; a budget that changed since is refused, since
+    the registered arena cannot be dropped or resized."""
+    global _shared_arena_mib
+    budget = gpu_mem_budget_mb()
+    with _shared_arena_lock:
+        if _shared_arena_mib is None:
+            mem_info = ort.OrtMemoryInfo(
+                "Cuda", ort.OrtAllocatorType.ORT_ARENA_ALLOCATOR, 0, ort.OrtMemType.DEFAULT
+            )
+            arena = ort.OrtArenaCfg({"max_mem": budget << 20, "arena_extend_strategy": 0})
+            ort.create_and_register_allocator_v2(
+                "CUDAExecutionProvider", mem_info, {"device_id": "0"}, arena
+            )
+            _shared_arena_mib = budget
+        elif _shared_arena_mib != budget:
+            raise RuntimeError(
+                f"the shared GPU arena is already registered at {_shared_arena_mib} MiB; "
+                f"{GPU_MEM_BUDGET_ENV}={budget} needs a new process"
+            )
 
 
 class MattingBackend(ABC):
@@ -291,7 +347,10 @@ class BiRefNetMattingBackend(MattingBackend):
         self.cpu_threads = cpu_threads
 
     def cuda_provider_options(self) -> dict[str, Any]:
-        """This model's CUDA execution provider options."""
+        """This model's CUDA execution provider options: on a shared arena the
+        arena's own cap applies, so the session sets none."""
+        if gpu_arena() == "shared":
+            return dict(CUDA_PROVIDER_OPTIONS)
         return {**CUDA_PROVIDER_OPTIONS, "gpu_mem_limit": gpu_mem_limit(self.GPU_MEM_LIMIT)}
 
     def load(self) -> None:
@@ -366,6 +425,13 @@ class BiRefNetMattingBackend(MattingBackend):
         ]
 
         def cuda_session() -> Any:
+            if gpu_arena() == "shared":
+                _register_shared_arena(ort)
+                options = ort.SessionOptions()
+                options.add_session_config_entry("session.use_env_allocators", "1")
+                return ort.InferenceSession(
+                    self._model_path, sess_options=options, providers=providers
+                )
             return ort.InferenceSession(self._model_path, providers=providers)
 
         session: Any | None

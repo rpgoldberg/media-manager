@@ -227,6 +227,26 @@ def test_the_gpu_memory_budget_is_passed_by_name(tmp_path: Path) -> None:
     assert "7000" not in " ".join(argv)  # by name, never by value
 
 
+def test_the_gpu_arena_mode_is_passed_by_name(tmp_path: Path) -> None:
+    done, argv = _run(
+        tmp_path,
+        str(tmp_path / "state"),
+        MASK_BATCH_IMAGE="worker@sha256:abc",
+        MASK_GPU_ARENA="shared",
+    )
+    assert done.returncode == 0, done.stderr
+    assert argv[argv.index("MASK_GPU_ARENA") - 1] == "-e"
+    assert "shared" not in " ".join(argv)
+
+
+def test_the_header_states_the_shared_arenas_bounds() -> None:
+    from app.workers.matting import MAX_GPU_MEM_BUDGET_MB, SHARED_ARENA_MIN_MB
+
+    header = " ".join(SCRIPT.read_text().split())
+    assert f"MASK_GPU_ARENA=shared: minimum {SHARED_ARENA_MIN_MB}" in header
+    assert (SHARED_ARENA_MIN_MB, MAX_GPU_MEM_BUDGET_MB) == (7168, 12288)
+
+
 def test_the_header_states_the_budgets_bounds() -> None:
     """GPU1-FIX S1: the operator's header names the bounds the driver enforces."""
     from app.workers.matting import MAX_GPU_MEM_BUDGET_MB, MIN_GPU_MEM_BUDGET_MB

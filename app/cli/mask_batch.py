@@ -182,6 +182,7 @@ from ..workers.matting import (
     BiRefNetMattingBackend,
     IsNetMattingBackend,
     MattingBackend,
+    gpu_arena,
     gpu_mem_budget_mb,
     gpu_mem_limit,
 )
@@ -1768,6 +1769,7 @@ def run_batch(items: Sequence[WorkItem], config: BatchConfig, rt: Runtime) -> in
     rt.emit(
         {
             "event": "gpu_budget",
+            "arena": gpu_arena(),
             "budget_mib": gpu_mem_budget_mb(),
             "birefnet_limit_mib": gpu_mem_limit(BiRefNetMattingBackend.GPU_MEM_LIMIT) >> 20,
             "isnet_limit_mib": gpu_mem_limit(IsNetMattingBackend.GPU_MEM_LIMIT) >> 20,

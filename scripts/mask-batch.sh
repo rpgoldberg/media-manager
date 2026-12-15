@@ -25,8 +25,12 @@
 #                         through the tunnel); media-manager's settings read it, default 1800
 #   MASK_GPU_MEM_BUDGET_MB   the total of the sessions' arena caps (CUDA's own memory sits outside it), in MiB:
 #                         default 12288, minimum 10240, maximum 12288. BiRefNet keeps 8 GiB, each IS-Net
-#                         takes half the rest. The default keeps the 8/2/2 GiB caps; the arena now grows by
-#                         the size requested instead of doubling. Lower it only after a live peak measurement
+#                         takes half the rest. The default keeps the 8/2/2 GiB caps. Lower it only after a
+#                         live peak measurement
+#   MASK_GPU_ARENA        separate (default): one capped arena per model, as above. shared: ONE arena for all
+#                         three models, capped at MASK_GPU_MEM_BUDGET_MB (MASK_GPU_ARENA=shared: minimum 7168,
+#                         maximum 12288); the card grew ~7.45 GB instead of ~9.46 GB, same masks. A shared
+#                         arena is held until the container exits: a gate's release frees nothing
 #   MASK_BATCH_NAME       the container name (default mask-batch): one batch at a time; stop it
 #                         with `docker stop -t 120 mask-batch` (it finishes the images past the GPU;
 #                         the others in flight are not recorded and run again first)
@@ -72,7 +76,7 @@ args=(run --rm --init --name "${MASK_BATCH_NAME:-mask-batch}" --network host
 for name in DATABASE_URL PGPASSWORD PGSSLMODE \
             S3_ENDPOINT_URL S3_REGION S3_BUCKET S3_ACCESS_KEY S3_SECRET_KEY S3_SECURE \
             RAW_S3_ENDPOINT_URL RAW_S3_REGION RAW_S3_BUCKET RAW_S3_ACCESS_KEY RAW_S3_SECRET_KEY \
-            MASK_BATCH_RESIDENTIAL_IP MASK_GPU_MEM_BUDGET_MB MASK_STORE_GRANTS MASK_STORE_REVOKED DB_POOL_RECYCLE ENVIRONMENT; do
+            MASK_BATCH_RESIDENTIAL_IP MASK_GPU_MEM_BUDGET_MB MASK_GPU_ARENA MASK_STORE_GRANTS MASK_STORE_REVOKED DB_POOL_RECYCLE ENVIRONMENT; do
   [ -n "${!name+x}" ] && args+=(-e "$name")
 done
 if [ -n "${PGSSLROOTCERT:-}" ]; then

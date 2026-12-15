@@ -1098,10 +1098,38 @@ def test_a_run_reports_its_gpu_budget_and_each_sessions_cap(
     (budget,) = _events(events, "gpu_budget")
     assert budget == {
         "event": "gpu_budget",
+        "arena": "separate",
         "budget_mib": 10240,
         "birefnet_limit_mib": 8192,
         "isnet_limit_mib": 1024,
     }
+
+
+def test_a_run_on_a_shared_arena_says_so(
+    db_session: Session, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GPU-CAP: on a shared arena every session's cap is the one arena's."""
+    monkeypatch.setenv("MASK_GPU_ARENA", "shared")
+    monkeypatch.setenv("MASK_GPU_MEM_BUDGET_MB", "7680")
+    raw = _Raw(tmp_path / "raw")
+    events: list[dict[str, Any]] = []
+    rt = _runtime(db_session, tmp_path, raw, backend=StubMattingBackend(), events=events)
+    mb.run_batch([raw.add(1)], mb.BatchConfig(), rt)
+    (budget,) = _events(events, "gpu_budget")
+    assert budget == {
+        "event": "gpu_budget",
+        "arena": "shared",
+        "budget_mib": 7680,
+        "birefnet_limit_mib": 7680,
+        "isnet_limit_mib": 7680,
+    }
+
+
+def test_build_backend_refuses_an_unknown_gpu_arena(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MASK_GPU_ARENA", "pooled")
+    args = mb._parser().parse_args(["run", "--worklist", "w"])
+    with pytest.raises(mb.Refused, match="MASK_GPU_ARENA='pooled'"):
+        mb.build_backend(args)
 
 
 def test_the_dry_run_touches_nothing(tmp_path: Path) -> None:

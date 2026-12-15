@@ -223,6 +223,7 @@ def _no_shell_gpu_budget() -> Generator[None, None, None]:
     test's: a test's ``monkeypatch.undo()`` must not bring the shell value back."""
     with pytest.MonkeyPatch.context() as mp:
         mp.delenv("MASK_GPU_MEM_BUDGET_MB", raising=False)
+        mp.delenv("MASK_GPU_ARENA", raising=False)
         yield
 
 

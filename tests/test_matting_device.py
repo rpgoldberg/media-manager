@@ -38,17 +38,34 @@ class _Options:
         self.enable_mem_pattern = True
         self.intra_op_num_threads = 0
         self.inter_op_num_threads = 0
+        self.config: dict[str, str] = {}
+
+    def add_session_config_entry(self, key: str, value: str) -> None:
+        self.config[key] = value
 
 
 class _FakeOrt(types.ModuleType):
-    """``cuda_loads``: whether a session asked for CUDA comes up with it."""
+    """``cuda_loads``: whether a session asked for CUDA comes up with it.
+    ``allocators`` records every allocator registered on the environment."""
 
     def __init__(self, *, cuda_loads: bool) -> None:
         super().__init__("onnxruntime")
         self.cuda_loads = cuda_loads
         self.sessions: list[_Session] = []
+        self.allocators: list[tuple[str, tuple[Any, ...], dict[str, str], dict[str, int]]] = []
         self.SessionOptions = _Options
+        self.OrtAllocatorType = types.SimpleNamespace(ORT_ARENA_ALLOCATOR="arena")
+        self.OrtMemType = types.SimpleNamespace(DEFAULT="default")
+        self.OrtMemoryInfo = lambda *args: args
+        self.OrtArenaCfg = lambda cfg: dict(cfg)
         ort = self
+
+        def create_and_register_allocator_v2(
+            provider: str, mem_info: Any, provider_options: dict[str, str], arena_cfg: Any
+        ) -> None:
+            ort.allocators.append((provider, mem_info, provider_options, arena_cfg))
+
+        self.create_and_register_allocator_v2 = create_and_register_allocator_v2
 
         class _Session:
             def __init__(self, path: str, sess_options: Any = None, providers: Any = None) -> None:
@@ -70,6 +87,7 @@ class _FakeOrt(types.ModuleType):
 def fake_ort(monkeypatch: pytest.MonkeyPatch) -> Generator[_FakeOrt, None, None]:
     ort = _FakeOrt(cuda_loads=True)
     monkeypatch.setitem(sys.modules, "onnxruntime", ort)
+    monkeypatch.setattr(matting, "_shared_arena_mib", None)  # a fresh process: none registered
     yield ort
 
 
@@ -87,9 +105,20 @@ def test_cuda_is_the_default_and_asks_for_cuda_first_with_the_pinned_options(
     assert session.requested[0] == ("CUDAExecutionProvider", backend.cuda_provider_options())
     # GPU1-FIX: BiRefNet keeps its 8 GiB floor at the default 12288 MiB budget
     assert backend.cuda_provider_options() == {**CUDA_PROVIDER_OPTIONS, "gpu_mem_limit": 8 << 30}
-    assert CUDA_PROVIDER_OPTIONS["device_id"] == 0
-    assert CUDA_PROVIDER_OPTIONS["arena_extend_strategy"] == "kSameAsRequested"
+    assert CUDA_PROVIDER_OPTIONS == {"device_id": 0}
     assert backend.active_provider == "CUDAExecutionProvider"
+
+
+def test_the_arenas_grow_by_onnxruntimes_default_doubling() -> None:
+    """GPU-CAP: with ``kSameAsRequested`` BiRefNet fails inside its 8 GiB cap on
+    the first image (BFCArena "Available memory ... is smaller than requested",
+    2 of 2 runs on the RTX 4070 Ti); onnxruntime's default (doubling) runs all
+    18 bench images in the same cap with the same masks."""
+    for backend in (
+        BiRefNetMattingBackend(model_path="/b.onnx"),
+        IsNetMattingBackend(model_path="/i.onnx"),
+    ):
+        assert "arena_extend_strategy" not in backend.cuda_provider_options()
 
 
 def test_each_model_has_its_own_gpu_arena_cap() -> None:
@@ -124,8 +153,7 @@ def test_a_budget_above_the_minimum_gives_birefnet_its_floor_and_the_rest_to_the
     assert matting.gpu_mem_limit(BiRefNetMattingBackend.GPU_MEM_LIMIT) == 8 << 30
     assert matting.gpu_mem_limit(IsNetMattingBackend.GPU_MEM_LIMIT) == 1536 << 20
     options = IsNetMattingBackend(model_path="/i.onnx").cuda_provider_options()
-    assert options["gpu_mem_limit"] == 1536 << 20
-    assert options["arena_extend_strategy"] == "kSameAsRequested"
+    assert options == {**CUDA_PROVIDER_OPTIONS, "gpu_mem_limit": 1536 << 20}
 
 
 @pytest.mark.parametrize(
@@ -196,6 +224,134 @@ def test_the_sessions_the_mask_batch_loads_stay_within_the_budget(
     assert len(limits) == 3
     assert limits[0] == 8 << 30
     assert sum(limits) <= budget << 20
+    assert fake_ort.allocators == []  # separate arenas: nothing on the environment
+
+
+# GPU-CAP: MASK_GPU_ARENA=shared puts every session on ONE CUDA arena capped at the
+# budget. The models run one after another, so their activations reuse the same
+# memory: 7,430-7,451 MiB of card growth for BiRefNet plus both donors (9,461 MiB
+# with separate arenas), the same 18 bench masks byte for byte. 6,656-6,912 MiB
+# arenas fail; 7,168 runs.
+
+
+def _basekept() -> Any:
+    backend = masks_cli.make_backend(
+        "birefnet-basekept", "/b.onnx", "/g.onnx", "/a.onnx", device="cuda", cpu_threads=0
+    )
+    assert backend is not None
+    return backend
+
+
+@pytest.mark.parametrize("budget", [7168, 8192, 12288])
+def test_a_shared_arena_holds_every_session_within_the_budget(
+    fake_ort: _FakeOrt, monkeypatch: pytest.MonkeyPatch, budget: int
+) -> None:
+    monkeypatch.setenv("MASK_GPU_ARENA", "shared")
+    monkeypatch.setenv("MASK_GPU_MEM_BUDGET_MB", str(budget))
+    _basekept().load()
+    (allocator,) = fake_ort.allocators
+    provider, mem_info, provider_options, arena = allocator
+    assert provider == "CUDAExecutionProvider"
+    assert mem_info == ("Cuda", "arena", 0, "default")
+    assert provider_options == {"device_id": "0"}
+    assert arena == {"max_mem": budget << 20, "arena_extend_strategy": 0}  # 0: doubling
+    assert [s.path for s in fake_ort.sessions] == ["/b.onnx", "/g.onnx", "/a.onnx"]
+    for session in fake_ort.sessions:
+        assert session.sess_options.config == {"session.use_env_allocators": "1"}
+        assert session.requested[0] == ("CUDAExecutionProvider", CUDA_PROVIDER_OPTIONS)
+    assert matting.gpu_mem_limit(BiRefNetMattingBackend.GPU_MEM_LIMIT) == budget << 20
+    assert matting.gpu_mem_limit(IsNetMattingBackend.GPU_MEM_LIMIT) == budget << 20
+
+
+def test_the_shared_arena_is_registered_once_per_process(
+    fake_ort: _FakeOrt, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A gate's release and reload, or a second backend, reuses the arena (onnxruntime
+    has no way to drop one: it is held until the process exits)."""
+    monkeypatch.setenv("MASK_GPU_ARENA", "shared")
+    backend = _basekept()
+    backend.load()
+    backend.release()
+    backend.load()
+    _basekept().load()
+    assert len(fake_ort.allocators) == 1
+    assert len(fake_ort.sessions) == 9
+    assert all(s.sess_options.config for s in fake_ort.sessions)
+
+
+def test_a_shared_arena_whose_budget_changed_is_refused(
+    fake_ort: _FakeOrt, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MASK_GPU_ARENA", "shared")
+    monkeypatch.setenv("MASK_GPU_MEM_BUDGET_MB", "8192")
+    _basekept().load()
+    monkeypatch.setenv("MASK_GPU_MEM_BUDGET_MB", "9216")
+    with pytest.raises(RuntimeError, match="shared GPU arena.*8192 MiB.*9216"):
+        BiRefNetMattingBackend(model_path="/b.onnx")._get_session()
+    assert len(fake_ort.allocators) == 1
+
+
+def test_a_shared_arena_that_cannot_be_registered_fails_the_load(
+    fake_ort: _FakeOrt, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MASK_GPU_ARENA", "shared")
+
+    def broken(*args: Any) -> None:
+        raise RuntimeError("no CUDA device")
+
+    monkeypatch.setattr(fake_ort, "create_and_register_allocator_v2", broken)
+    with pytest.raises(RuntimeError, match="failed to load ONNX weights.*no CUDA device"):
+        BiRefNetMattingBackend(model_path="/b.onnx", device="cuda")._get_session()
+    assert matting._shared_arena_mib is None
+    backend = BiRefNetMattingBackend(model_path="/b.onnx", device="auto")
+    backend._get_session()  # auto: the lean CPU session, as for any CUDA failure
+    assert backend.active_provider == "CPUExecutionProvider"
+
+
+def test_a_cpu_session_never_registers_a_gpu_arena(
+    fake_ort: _FakeOrt, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MASK_GPU_ARENA", "shared")
+    BiRefNetMattingBackend(model_path="/b.onnx", device="cpu")._get_session()
+    assert fake_ort.allocators == []
+    assert fake_ort.sessions[0].sess_options.config == {}
+
+
+@pytest.mark.parametrize("raw", [None, "", " separate\n"])
+def test_separate_arenas_are_the_default(monkeypatch: pytest.MonkeyPatch, raw: str | None) -> None:
+    if raw is None:
+        monkeypatch.delenv("MASK_GPU_ARENA", raising=False)
+    else:
+        monkeypatch.setenv("MASK_GPU_ARENA", raw)
+    assert matting.gpu_arena() == "separate"
+
+
+@pytest.mark.parametrize("raw", ["Shared", "one", "shared,separate", "0"])
+def test_an_unknown_arena_mode_is_refused(monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
+    monkeypatch.setenv("MASK_GPU_ARENA", raw)
+    with pytest.raises(ValueError, match="MASK_GPU_ARENA.*separate.*shared"):
+        matting.gpu_arena()
+    with pytest.raises(ValueError, match="MASK_GPU_ARENA"):
+        matting.gpu_mem_budget_mb()
+
+
+@pytest.mark.parametrize(("raw", "ok"), [("7167", False), ("7168", True), ("12288", True)])
+def test_a_shared_arena_accepts_budgets_from_7168(
+    monkeypatch: pytest.MonkeyPatch, raw: str, ok: bool
+) -> None:
+    monkeypatch.setenv("MASK_GPU_ARENA", "shared")
+    monkeypatch.setenv("MASK_GPU_MEM_BUDGET_MB", raw)
+    if ok:
+        assert matting.gpu_mem_budget_mb() == int(raw)
+    else:
+        with pytest.raises(ValueError, match="minimum 7168, maximum 12288"):
+            matting.gpu_mem_budget_mb()
+
+
+def test_separate_arenas_keep_their_10240_minimum(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MASK_GPU_MEM_BUDGET_MB", "8192")
+    with pytest.raises(ValueError, match="minimum 10240, maximum 12288"):
+        matting.gpu_mem_budget_mb()
 
 
 def test_cuda_refuses_a_session_without_cuda(fake_ort: _FakeOrt) -> None:
